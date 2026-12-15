@@ -11,10 +11,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.os.Build
 import android.os.IBinder
 import android.view.Gravity
@@ -23,10 +19,9 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 
-class OverlayService : Service(), SensorEventListener {
+class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
-    private lateinit var sensorManager: SensorManager
 
     private var cockpitView: CockpitFrameView? = null
     private var wheelView: SteeringWheelView? = null
@@ -39,20 +34,13 @@ class OverlayService : Service(), SensorEventListener {
     private var handbrakeActive = true
     private var currentGear = "1"
     private var hudVisible = true
-    private var smoothedTilt = 0f
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         startForegroundNotification()
-
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
-
         setupOverlayUI()
     }
 
@@ -82,6 +70,8 @@ class OverlayService : Service(), SensorEventListener {
         }
     }
 
+    // Android 12+ blocks taps from reaching the game if an overlay window is more than
+    // 80% opaque. alpha = 0.8f keeps the overlay under that limit so touches pass through.
     private fun layoutParams(
         width: Int,
         height: Int,
@@ -91,6 +81,7 @@ class OverlayService : Service(), SensorEventListener {
         yOffset: Int = 0
     ): WindowManager.LayoutParams {
         var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
         if (!touchable) {
@@ -106,11 +97,12 @@ class OverlayService : Service(), SensorEventListener {
             this.gravity = gravity
             x = xOffset
             y = yOffset
+            alpha = 0.8f
         }
     }
 
     private fun setupOverlayUI() {
-        // 1) Full-screen decoration layer (cockpit frame + wheel). Touches pass through to the game.
+        // 1) Cockpit frame: full screen, touches pass through to the game
         val cockpit = CockpitFrameView(this)
         cockpitView = cockpit
         windowManager.addView(
@@ -123,6 +115,7 @@ class OverlayService : Service(), SensorEventListener {
             )
         )
 
+        // 2) Steering wheel: fixed, does not move, touches pass through
         val wheel = SteeringWheelView(this)
         wheelView = wheel
         windowManager.addView(
@@ -136,7 +129,7 @@ class OverlayService : Service(), SensorEventListener {
             )
         )
 
-        // 2) Switch panel (touchable, small window)
+        // 3) Switch panel (AWD / DIFF / PARK): small window that catches taps
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(0xAA181818.toInt())
@@ -157,7 +150,7 @@ class OverlayService : Service(), SensorEventListener {
             )
         )
 
-        // 3) Gear button (touchable, small window)
+        // 4) Gear button: small window that catches taps
         val gears = listOf("R", "N", "1", "1+", "H")
         var gearIdx = gears.indexOf(currentGear).coerceAtLeast(0)
         val gearBtn = Button(this).apply {
@@ -182,7 +175,7 @@ class OverlayService : Service(), SensorEventListener {
             )
         )
 
-        // 4) HUD show/hide button (always visible)
+        // 5) HUD show/hide button: always visible
         val toggleBtn = Button(this).apply {
             text = "HUD"
             textSize = 11f
@@ -222,20 +215,8 @@ class OverlayService : Service(), SensorEventListener {
         }
     }
 
-    override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
-            val tiltY = event.values[1]
-            smoothedTilt += 0.2f * (tiltY - smoothedTilt)
-            val targetAngle = (smoothedTilt * 18f).coerceIn(-160f, 160f)
-            wheelView?.rotation = targetAngle
-        }
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
-
     override fun onDestroy() {
         super.onDestroy()
-        sensorManager.unregisterListener(this)
         listOf<View?>(cockpitView, wheelView, switchPanel, gearButton, hudToggleButton).forEach { view ->
             if (view != null) {
                 try {
