@@ -75,7 +75,7 @@ class MainActivity : AppCompatActivity() {
             )
             startActivity(intent)
         } else {
-            startForegroundService(Intent(this, OverlayService::class.java))
+            ContextCompat.startForegroundService(this, Intent(this, OverlayService::class.java))
             Toast.makeText(this, "HUD Active! Open MudRunner.", Toast.LENGTH_SHORT).show()
         }
     }
