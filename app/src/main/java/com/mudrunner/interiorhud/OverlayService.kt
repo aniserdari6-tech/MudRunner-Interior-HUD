@@ -21,22 +21,25 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 
 class OverlayService : Service(), SensorEventListener {
 
     private lateinit var windowManager: WindowManager
-    private lateinit var rootLayout: FrameLayout
-    private lateinit var hudContainer: FrameLayout
-    private lateinit var wheelView: SteeringWheelView
     private lateinit var sensorManager: SensorManager
+
+    private var cockpitView: CockpitFrameView? = null
+    private var wheelView: SteeringWheelView? = null
+    private var switchPanel: LinearLayout? = null
+    private var gearButton: Button? = null
+    private var hudToggleButton: Button? = null
 
     private var awdActive = false
     private var diffLockActive = false
     private var handbrakeActive = true
     private var currentGear = "1"
     private var hudVisible = true
+    private var smoothedTilt = 0f
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -52,6 +55,9 @@ class OverlayService : Service(), SensorEventListener {
 
         setupOverlayUI()
     }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
 
     private fun startForegroundNotification() {
         val channelId = "hud_overlay_channel"
@@ -69,53 +75,91 @@ class OverlayService : Service(), SensorEventListener {
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(1, notification)
         }
     }
 
-    private fun setupOverlayUI() {
-        rootLayout = FrameLayout(this)
-        hudContainer = FrameLayout(this)
-
-        val cockpitView = CockpitFrameView(this)
-        hudContainer.addView(cockpitView)
-
-        wheelView = SteeringWheelView(this)
-        val wheelParams = FrameLayout.LayoutParams(420, 420).apply {
-            gravity = Gravity.BOTTOM or Gravity.START
-            leftMargin = 60
-            bottomMargin = 20
+    private fun layoutParams(
+        width: Int,
+        height: Int,
+        gravity: Int,
+        touchable: Boolean,
+        xOffset: Int = 0,
+        yOffset: Int = 0
+    ): WindowManager.LayoutParams {
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (!touchable) {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
-        hudContainer.addView(wheelView, wheelParams)
+        return WindowManager.LayoutParams(
+            width,
+            height,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            flags,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            this.gravity = gravity
+            x = xOffset
+            y = yOffset
+        }
+    }
 
-        val switchPanel = LinearLayout(this).apply {
+    private fun setupOverlayUI() {
+        // 1) Full-screen decoration layer (cockpit frame + wheel). Touches pass through to the game.
+        val cockpit = CockpitFrameView(this)
+        cockpitView = cockpit
+        windowManager.addView(
+            cockpit,
+            layoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                Gravity.TOP or Gravity.START,
+                touchable = false
+            )
+        )
+
+        val wheel = SteeringWheelView(this)
+        wheelView = wheel
+        windowManager.addView(
+            wheel,
+            layoutParams(
+                dp(190), dp(190),
+                Gravity.BOTTOM or Gravity.START,
+                touchable = false,
+                xOffset = dp(30),
+                yOffset = dp(10)
+            )
+        )
+
+        // 2) Switch panel (touchable, small window)
+        val panel = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(0xAA181818.toInt())
-            setPadding(16, 12, 16, 12)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
         }
+        panel.addView(createToggleButton("AWD", false) { awdActive = !awdActive; awdActive })
+        panel.addView(createToggleButton("DIFF", false) { diffLockActive = !diffLockActive; diffLockActive })
+        panel.addView(createToggleButton("PARK", true) { handbrakeActive = !handbrakeActive; handbrakeActive })
+        switchPanel = panel
+        windowManager.addView(
+            panel,
+            layoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+                touchable = true,
+                yOffset = dp(16)
+            )
+        )
 
-        val awdBtn = createToggleButton("AWD") { awdActive = !awdActive; awdActive }
-        val diffBtn = createToggleButton("DIFF") { diffLockActive = !diffLockActive; diffLockActive }
-        val parkBtn = createToggleButton("PARK", true) { handbrakeActive = !handbrakeActive; handbrakeActive }
-
-        switchPanel.addView(awdBtn)
-        switchPanel.addView(diffBtn)
-        switchPanel.addView(parkBtn)
-
-        val switchParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            bottomMargin = 35
-        }
-        hudContainer.addView(switchPanel, switchParams)
-
+        // 3) Gear button (touchable, small window)
         val gears = listOf("R", "N", "1", "1+", "H")
-        var gearIdx = 2
+        var gearIdx = gears.indexOf(currentGear).coerceAtLeast(0)
         val gearBtn = Button(this).apply {
             text = "GEAR\n[$currentGear]"
             setTextColor(0xFFFFB300.toInt())
@@ -126,43 +170,46 @@ class OverlayService : Service(), SensorEventListener {
                 text = "GEAR\n[$currentGear]"
             }
         }
-        val gearParams = FrameLayout.LayoutParams(200, 180).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            rightMargin = 60
-            bottomMargin = 40
-        }
-        hudContainer.addView(gearBtn, gearParams)
+        gearButton = gearBtn
+        windowManager.addView(
+            gearBtn,
+            layoutParams(
+                dp(90), dp(80),
+                Gravity.BOTTOM or Gravity.END,
+                touchable = true,
+                xOffset = dp(30),
+                yOffset = dp(20)
+            )
+        )
 
-        rootLayout.addView(hudContainer)
-
-        val toggleHudBtn = Button(this).apply {
+        // 4) HUD show/hide button (always visible)
+        val toggleBtn = Button(this).apply {
             text = "HUD"
             textSize = 11f
             setTextColor(Color.WHITE)
             setBackgroundColor(0x88000000.toInt())
             setOnClickListener {
                 hudVisible = !hudVisible
-                hudContainer.visibility = if (hudVisible) View.VISIBLE else View.GONE
+                val v = if (hudVisible) View.VISIBLE else View.GONE
+                cockpitView?.visibility = v
+                wheelView?.visibility = v
+                switchPanel?.visibility = v
+                gearButton?.visibility = v
             }
         }
-        val toggleParams = FrameLayout.LayoutParams(150, 90).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            topMargin = 10
-        }
-        rootLayout.addView(toggleHudBtn, toggleParams)
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
+        hudToggleButton = toggleBtn
+        windowManager.addView(
+            toggleBtn,
+            layoutParams(
+                dp(70), dp(40),
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+                touchable = true,
+                yOffset = dp(6)
+            )
         )
-
-        windowManager.addView(rootLayout, params)
     }
 
-    private fun createToggleButton(label: String, initial: Boolean = false, onToggle: () -> Boolean): Button {
+    private fun createToggleButton(label: String, initial: Boolean, onToggle: () -> Boolean): Button {
         return Button(this).apply {
             text = label
             textSize = 12f
@@ -178,8 +225,9 @@ class OverlayService : Service(), SensorEventListener {
     override fun onSensorChanged(event: SensorEvent) {
         if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
             val tiltY = event.values[1]
-            val targetAngle = (tiltY * 18f).coerceIn(-160f, 160f)
-            wheelView.rotation = targetAngle
+            smoothedTilt += 0.2f * (tiltY - smoothedTilt)
+            val targetAngle = (smoothedTilt * 18f).coerceIn(-160f, 160f)
+            wheelView?.rotation = targetAngle
         }
     }
 
@@ -188,7 +236,14 @@ class OverlayService : Service(), SensorEventListener {
     override fun onDestroy() {
         super.onDestroy()
         sensorManager.unregisterListener(this)
-        if (::rootLayout.isInitialized) windowManager.removeView(rootLayout)
+        listOf<View?>(cockpitView, wheelView, switchPanel, gearButton, hudToggleButton).forEach { view ->
+            if (view != null) {
+                try {
+                    windowManager.removeView(view)
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     inner class CockpitFrameView(context: Context) : View(context) {
